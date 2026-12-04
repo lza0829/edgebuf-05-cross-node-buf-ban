@@ -138,6 +138,7 @@ th, td {
   padding: 9px 10px;
 }
 th { background: #e3efe9; font-weight: 700; }
+tr.红 td { background: #fbe9e4; color: #8c2f22; }
 @media (max-width: 900px) {
   .顶轨 { grid-template-columns: 1fr; }
   .英雄 h1 { font-size: 32px; }

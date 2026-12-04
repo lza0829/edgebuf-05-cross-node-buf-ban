@@ -40,6 +40,9 @@ CREATE TABLE IF NOT EXISTS 缓环仓 (
   已用 INTEGER NOT NULL DEFAULT 0,
   头序 INTEGER NOT NULL DEFAULT 0,
   尾序 INTEGER NOT NULL DEFAULT 0,
+  态 TEXT NOT NULL DEFAULT '活',
+  建环窗 TEXT NOT NULL DEFAULT '',
+  改灌代 INTEGER NOT NULL DEFAULT 0,
   建时 TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS 入帧簿 (
@@ -49,7 +52,8 @@ CREATE TABLE IF NOT EXISTS 入帧簿 (
   序 INTEGER NOT NULL,
   载荷摘要 TEXT NOT NULL,
   态 TEXT NOT NULL DEFAULT '在环',
-  入时 TEXT NOT NULL
+  入时 TEXT NOT NULL,
+  帧节点前缀 TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS 水位钉 (
   环号 TEXT PRIMARY KEY,
@@ -90,54 +94,161 @@ CREATE TABLE IF NOT EXISTS 空桩 (
   说明 TEXT NOT NULL DEFAULT '',
   态 TEXT NOT NULL DEFAULT '空'
 );
+CREATE TABLE IF NOT EXISTS 节回表 (
+  回执号 TEXT PRIMARY KEY,
+  节点号 TEXT NOT NULL,
+  环号 TEXT NOT NULL,
+  环窗 TEXT NOT NULL,
+  态 TEXT NOT NULL DEFAULT '有效',
+  钉时 TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS 粘贴日志 (
+  记号 TEXT PRIMARY KEY,
+  键 TEXT NOT NULL,
+  节点号 TEXT NOT NULL,
+  环号 TEXT NOT NULL,
+  帧节点前缀 TEXT NOT NULL DEFAULT '',
+  回执号 TEXT NOT NULL DEFAULT '',
+  错码 TEXT NOT NULL,
+  记时 TEXT NOT NULL
+);
 """
     )
+    # 老库补列
+    _确保列(c, "入帧簿", "帧节点前缀", "TEXT NOT NULL DEFAULT ''")
+    _确保列(c, "缓环仓", "态", "TEXT NOT NULL DEFAULT '活'")
+    _确保列(c, "缓环仓", "建环窗", "TEXT NOT NULL DEFAULT ''")
+    _确保列(c, "缓环仓", "改灌代", "INTEGER NOT NULL DEFAULT 0")
+    # 老帧回填帧节点前缀（字节级对拍的基准列）
+    c.execute("UPDATE 入帧簿 SET 帧节点前缀=节点号 WHERE 帧节点前缀=''")
+    # 老环补建环窗；只在整环无任何节回行时补发，半截节回绝不拉起假愈
+    for r in c.execute("SELECT * FROM 缓环仓").fetchall():
+        窗 = r["建环窗"] or uuid.uuid4().hex[:12]
+        if not r["建环窗"]:
+            c.execute("UPDATE 缓环仓 SET 建环窗=? WHERE 环号=?", (窗, r["环号"]))
+        有行 = c.execute(
+            "SELECT 1 FROM 节回表 WHERE 节点号=? AND 环号=?",
+            (r["节点号"], r["环号"]),
+        ).fetchone()
+        if not 有行:
+            c.execute(
+                "INSERT INTO 节回表(回执号,节点号,环号,环窗,态,钉时) VALUES(?,?,?,?,?,?)",
+                (新号("节回"), r["节点号"], r["环号"], 窗, "有效", 现在()),
+            )
+
+
+def _确保列(c, 表: str, 列: str, 定义: str) -> None:
+    列们 = [r[1] for r in c.execute(f"PRAGMA table_info({表})")]
+    if 列 not in 列们:
+        c.execute(f"ALTER TABLE {表} ADD COLUMN {列} {定义}")
 
 
 def 清场归零(c) -> dict:
     初始化(c)
-    for t in ("云落册", "补传轨", "溢弃账", "溢弃策", "水位钉", "入帧簿", "缓环仓", "边节点"):
+    for t in ("粘贴日志", "节回表", "云落册", "补传轨", "溢弃账", "溢弃策", "水位钉", "入帧簿", "缓环仓", "边节点"):
         c.execute(f"DELETE FROM {t}")
     ts = 现在()
-    c.execute(
-        "INSERT INTO 边节点(节点号,名,态,入册时) VALUES(?,?,?,?)",
-        ("节甲", "边缘柜甲", "在线", ts),
-    )
-    c.execute(
-        "INSERT INTO 边节点(节点号,名,态,入册时) VALUES(?,?,?,?)",
-        ("节乙", "边缘柜乙", "离线", ts),
-    )
-    环号 = "环-节甲"
-    c.execute(
-        "INSERT INTO 缓环仓(环号,节点号,容量,已用,头序,尾序,建时) VALUES(?,?,?,?,?,?,?)",
-        (环号, "节甲", 默认容量, 0, 0, 0, ts),
-    )
-    c.execute(
-        "INSERT INTO 水位钉(环号,已确认序,悬空序,钉时) VALUES(?,?,?,?)",
-        (环号, 0, 0, ts),
-    )
-    c.execute(
-        "INSERT INTO 溢弃策(环号,策略,改时) VALUES(?,?,?)",
-        (环号, "拒新", ts),
-    )
+    for 节点号, 名 in (("节甲", "边缘柜甲"), ("节乙", "边缘柜乙")):
+        c.execute(
+            "INSERT INTO 边节点(节点号,名,态,入册时) VALUES(?,?,?,?)",
+            (节点号, 名, "在线", ts),
+        )
+        环号 = f"环-{节点号}"
+        窗 = uuid.uuid4().hex[:12]
+        c.execute(
+            "INSERT INTO 缓环仓(环号,节点号,容量,已用,头序,尾序,态,建环窗,改灌代,建时) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (环号, 节点号, 默认容量, 0, 0, 0, "活", 窗, 0, ts),
+        )
+        c.execute(
+            "INSERT INTO 水位钉(环号,已确认序,悬空序,钉时) VALUES(?,?,?,?)",
+            (环号, 0, 0, ts),
+        )
+        c.execute(
+            "INSERT INTO 溢弃策(环号,策略,改时) VALUES(?,?,?)",
+            (环号, "拒新", ts),
+        )
+        # 建环即发节回，回执钉在边节点侧（节回表），入帧簿线侧不写回执
+        c.execute(
+            "INSERT INTO 节回表(回执号,节点号,环号,环窗,态,钉时) VALUES(?,?,?,?,?,?)",
+            (新号("节回"), 节点号, 环号, 窗, "有效", ts),
+        )
     c.commit()
     return 情览(c)
 
 
+def 建环(c, 节点号: str = "节甲") -> dict:
+    """建环/重建环：换建环窗、零水位、发新节回；旧窗节回留在表内自然出窗。"""
+    节 = c.execute("SELECT * FROM 边节点 WHERE 节点号=?", (节点号,)).fetchone()
+    if not 节:
+        raise 边缓异常("节点不在册")
+    环号 = f"环-{节点号}"
+    窗 = uuid.uuid4().hex[:12]
+    ts = 现在()
+    旧 = c.execute("SELECT * FROM 缓环仓 WHERE 环号=?", (环号,)).fetchone()
+    if 旧:
+        c.execute("UPDATE 入帧簿 SET 态='清残' WHERE 环号=? AND 态='在环'", (环号,))
+        c.execute(
+            "UPDATE 缓环仓 SET 已用=0, 头序=0, 尾序=0, 态='活', 建环窗=?, 改灌代=0, 建时=? WHERE 环号=?",
+            (窗, ts, 环号),
+        )
+        c.execute(
+            "INSERT INTO 水位钉(环号,已确认序,悬空序,钉时) VALUES(?,?,?,?) "
+            "ON CONFLICT(环号) DO UPDATE SET 已确认序=0, 悬空序=0, 钉时=excluded.钉时",
+            (环号, 0, 0, ts),
+        )
+    else:
+        c.execute(
+            "INSERT INTO 缓环仓(环号,节点号,容量,已用,头序,尾序,态,建环窗,改灌代,建时) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (环号, 节点号, 默认容量, 0, 0, 0, "活", 窗, 0, ts),
+        )
+        c.execute(
+            "INSERT INTO 水位钉(环号,已确认序,悬空序,钉时) VALUES(?,?,?,?)",
+            (环号, 0, 0, ts),
+        )
+    c.execute(
+        "INSERT INTO 溢弃策(环号,策略,改时) VALUES(?,?,?) "
+        "ON CONFLICT(环号) DO UPDATE SET 策略=excluded.策略, 改时=excluded.改时",
+        (环号, "拒新", ts),
+    )
+    c.execute(
+        "INSERT INTO 节回表(回执号,节点号,环号,环窗,态,钉时) VALUES(?,?,?,?,?,?)",
+        (新号("节回"), 节点号, 环号, 窗, "有效", ts),
+    )
+    c.commit()
+    return {"环号": 环号, "情览": 情览(c)}
+
+
+def _节点绿(c, 节点号: str) -> str:
+    有效 = c.execute(
+        "SELECT COUNT(*) FROM 节回表 WHERE 节点号=? AND 态='有效'", (节点号,)
+    ).fetchone()[0]
+    半截 = c.execute(
+        "SELECT COUNT(*) FROM 节回表 WHERE 节点号=? AND 态='半截'", (节点号,)
+    ).fetchone()[0]
+    return "绿" if 有效 > 0 and 半截 == 0 else ""
+
+
 def 情览(c) -> dict:
     环 = c.execute("SELECT * FROM 缓环仓 WHERE 环号='环-节甲'").fetchone()
+    环乙 = c.execute("SELECT * FROM 缓环仓 WHERE 环号='环-节乙'").fetchone()
     水 = c.execute("SELECT * FROM 水位钉 WHERE 环号='环-节甲'").fetchone()
     return {
         "节点数": c.execute("SELECT COUNT(*) FROM 边节点").fetchone()[0],
         "在线数": c.execute("SELECT COUNT(*) FROM 边节点 WHERE 态='在线'").fetchone()[0],
         "环已用": 环["已用"] if 环 else 0,
         "环容量": 环["容量"] if 环 else 0,
+        "环乙已用": 环乙["已用"] if 环乙 else 0,
+        "环乙容量": 环乙["容量"] if 环乙 else 0,
         "已确认序": 水["已确认序"] if 水 else 0,
         "悬空序": 水["悬空序"] if 水 else 0,
         "在环帧": c.execute("SELECT COUNT(*) FROM 入帧簿 WHERE 态='在环'").fetchone()[0],
         "溢弃行": c.execute("SELECT COUNT(*) FROM 溢弃账").fetchone()[0],
         "补传窗": c.execute("SELECT COUNT(*) FROM 补传轨 WHERE 态='开'").fetchone()[0],
         "云落行": c.execute("SELECT COUNT(*) FROM 云落册").fetchone()[0],
+        "节回行": c.execute("SELECT COUNT(*) FROM 节回表").fetchone()[0],
+        "粘贴红": c.execute("SELECT COUNT(*) FROM 粘贴日志").fetchone()[0],
+        "节甲绿": _节点绿(c, "节甲"),
+        "节乙绿": _节点绿(c, "节乙"),
     }
 
 
@@ -148,11 +259,24 @@ def _环(c, 环号: str = "环-节甲"):
     return 环
 
 
+def _核节回(c, 环) -> None:
+    """本节点写入前必须能核到串节点回执（节点号、环号、回执号同窗）。"""
+    回 = c.execute(
+        "SELECT 1 FROM 节回表 WHERE 节点号=? AND 环号=? AND 态='有效' AND 环窗=?",
+        (环["节点号"], 环["环号"], 环["建环窗"]),
+    ).fetchone()
+    if not 回:
+        raise 边缓异常("缺节回执禁灌")
+
+
 def 灌一撮帧(c, 条数: int = 3, 环号: str = "环-节甲") -> dict:
     环 = _环(c, 环号)
+    if 环["态"] != "活":
+        raise 边缓异常("环停改灌后水位")
     节 = c.execute("SELECT * FROM 边节点 WHERE 节点号=?", (环["节点号"],)).fetchone()
     if not 节 or 节["态"] != "在线":
         raise 边缓异常("离线拒入帧")
+    _核节回(c, 环)
     策 = c.execute("SELECT * FROM 溢弃策 WHERE 环号=?", (环号,)).fetchone()
     策略 = 策["策略"] if 策 else "拒新"
     写入 = []
@@ -185,8 +309,8 @@ def 灌一撮帧(c, 条数: int = 3, 环号: str = "环-节甲") -> dict:
         载荷 = f"{环['节点号']}:{序}:{uuid.uuid4().hex[:8]}"
         ts = 现在()
         c.execute(
-            "INSERT INTO 入帧簿(帧号,节点号,环号,序,载荷摘要,态,入时) VALUES(?,?,?,?,?,?,?)",
-            (帧号, 环["节点号"], 环号, 序, 摘要(载荷), "在环", ts),
+            "INSERT INTO 入帧簿(帧号,节点号,环号,序,载荷摘要,态,入时,帧节点前缀) VALUES(?,?,?,?,?,?,?,?)",
+            (帧号, 环["节点号"], 环号, 序, 摘要(载荷), "在环", ts, 环["节点号"]),
         )
         c.execute(
             "UPDATE 缓环仓 SET 已用=已用+1, 尾序=? WHERE 环号=?",
@@ -203,6 +327,8 @@ def 灌一撮帧(c, 条数: int = 3, 环号: str = "环-节甲") -> dict:
 
 def 钉确认水位(c, 环号: str = "环-节甲", 到序: int | None = None) -> dict:
     环 = _环(c, 环号)
+    if 环["态"] != "活":
+        raise 边缓异常("环停改灌后水位")
     水 = c.execute("SELECT * FROM 水位钉 WHERE 环号=?", (环号,)).fetchone()
     if not 水:
         raise 边缓异常("无水位钉")
@@ -361,13 +487,54 @@ def 缓核对(c, 环号: str = "环-节甲") -> dict:
         ).fetchone()[0]
         == 0
     )
-    ok = 位通 and 水通 and 云通 and not 半截脏
+    环核 = []
+    串齐 = True
+    for r in c.execute("SELECT * FROM 缓环仓 ORDER BY 环号").fetchall():
+        水r = c.execute("SELECT * FROM 水位钉 WHERE 环号=?", (r["环号"],)).fetchone()
+        在环r = c.execute(
+            "SELECT COUNT(*) FROM 入帧簿 WHERE 环号=? AND 态='在环'", (r["环号"],)
+        ).fetchone()[0]
+        前缀们 = [
+            row[0]
+            for row in c.execute(
+                "SELECT DISTINCT 帧节点前缀 FROM 入帧簿 WHERE 环号=?", (r["环号"],)
+            ).fetchall()
+        ]
+        # 字节级对拍：本环帧节点前缀禁止出现邻节点
+        异前缀 = [p for p in 前缀们 if p.encode("utf-8") != r["节点号"].encode("utf-8")]
+        有效回 = c.execute(
+            "SELECT COUNT(*) FROM 节回表 WHERE 节点号=? AND 环号=? AND 态='有效' AND 环窗=?",
+            (r["节点号"], r["环号"], r["建环窗"]),
+        ).fetchone()[0]
+        半截回 = c.execute(
+            "SELECT COUNT(*) FROM 节回表 WHERE 节点号=? AND 态='半截'", (r["节点号"],)
+        ).fetchone()[0]
+        核对点 = {
+            "回执齐": 有效回 == 1 and 半截回 == 0,
+            "前缀纯": not 异前缀,
+            "占用齐": r["已用"] == 在环r,
+            "水位稳": 水r is not None and 水r["已确认序"] <= r["尾序"],
+        }
+        串齐 = 串齐 and all(核对点.values())
+        环核.append(
+            {
+                "环号": r["环号"],
+                "节点号": r["节点号"],
+                "环态": r["态"],
+                "回执有无": "有" if 有效回 else "无",
+                "帧节点前缀": 前缀们,
+                "异前缀": 异前缀,
+                "核对点": 核对点,
+            }
+        )
+    ok = 位通 and 水通 and 云通 and not 半截脏 and 串齐
     return {
         "核对位": "通过" if ok else "未过",
         "环占用对齐": 位通,
         "水位未越尾": 水通,
         "半截脏": 半截脏,
         "云落行": 云落,
+        "环核": 环核,
         "情览": 情览(c),
     }
 
@@ -383,6 +550,8 @@ def 列表(c, 表: str) -> list[dict]:
         "补传轨",
         "云落册",
         "空桩",
+        "节回表",
+        "粘贴日志",
     }
     if 表 not in 允许:
         raise 边缓异常("未知表")

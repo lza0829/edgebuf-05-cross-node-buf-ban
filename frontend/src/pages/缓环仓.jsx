@@ -10,14 +10,15 @@ export default function 缓环仓() {
   return (
     <div className="卡">
       <h2>缓环仓</h2>
-      
       <div className="行"><button className="次" onClick={刷}>刷新</button></div>
       {错 && <div className="错">{错}</div>}
       <table>
         <thead><tr>{cols.map((c) => <th key={c}>{c}</th>)}</tr></thead>
         <tbody>
           {rows.map((r, i) => (
-            <tr key={i}>{cols.map((c) => <td key={c}>{String(r[c])}</td>)}</tr>
+            <tr key={i} className={r.态 === "停" ? "红" : ""}>
+              {cols.map((c) => <td key={c}>{String(r[c])}</td>)}
+            </tr>
           ))}
         </tbody>
       </table>

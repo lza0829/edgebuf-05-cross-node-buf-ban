@@ -1,8 +1,10 @@
-from fastapi import APIRouter, HTTPException
+from urllib.parse import quote
+
+from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from app.db import 连接
-from app.modules import 边缓栈
+from app.modules import 边缓栈, 跨节点串缓禁
 
 api = APIRouter()
 
@@ -25,6 +27,21 @@ class 溢策体(BaseModel):
 class 窗体(BaseModel):
     环号: str = "环-节甲"
     窗号: str = ""
+
+
+class 贴帧体(BaseModel):
+    帧节点前缀: str = ""
+    载荷: str = ""
+
+
+class 建环体(BaseModel):
+    节点号: str = "节甲"
+
+
+class 改灌体(BaseModel):
+    环号: str = "环-节甲"
+    回执号: str = ""
+    帧: list[贴帧体] = []
 
 
 def _run(fn, *a, **k):
@@ -85,6 +102,41 @@ def 半截清缓(body: 窗体):
 @api.get("/api/缓核对")
 def 缓核对():
     return _run(边缓栈.缓核对)
+
+
+@api.get("/api/节回")
+def 节回(节点号: str, 环号: str = "环-节甲"):
+    return _run(跨节点串缓禁.读节回, 节点号, 环号)
+
+
+@api.post("/api/建环")
+def 建环(body: 建环体):
+    return _run(边缓栈.建环, body.节点号)
+
+
+@api.post("/api/改灌")
+def 改灌(body: 改灌体):
+    return _run(
+        跨节点串缓禁.改灌,
+        body.环号,
+        body.回执号,
+        [f.model_dump() for f in body.帧],
+    )
+
+
+@api.get("/api/粘贴日志下载")
+def 粘贴日志下载(节点号: str | None = None):
+    c = 连接()
+    try:
+        文本 = 跨节点串缓禁.粘贴日志CSV(c, 节点号 or None)
+    finally:
+        c.close()
+    名 = f"粘贴日志-{节点号 or '全部'}.csv"
+    return Response(
+        content="\ufeff" + 文本,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(名)}"},
+    )
 
 
 @api.get("/api/列表/{name}")
